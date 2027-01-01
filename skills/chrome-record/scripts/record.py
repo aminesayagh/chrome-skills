@@ -3,12 +3,17 @@
 
   record.py plan     SCRIPT                          what will be done and checked; opens nothing
   record.py rehearse SCRIPT [--stop-before NAME]     plays it fast, without filming
-  record.py record   SCRIPT FOLDER [--width 1280]    plays it like a person: FOLDER/take-N.mp4, 1920x1080, 30 pictures a second,
-                                                     with its bookmarks inside, and take-N.mouse.json, the path of the mouse
-  record.py --check                                  self-check on an invented page
+  record.py record   SCRIPT FOLDER --scene N         plays one scene like a person, from where the last take of the scene before ended:
+                                                     FOLDER/scene-N-take-K.mp4, 1920x1080, 30 pictures a second, its bookmarks inside
+  record.py join     SCRIPT FOLDER                   the last good take of every scene, as one video: FOLDER/take-K.mp4
+  record.py record   SCRIPT FOLDER                   the whole script in one take: FOLDER/take-K.mp4
+  record.py --check                                  self-check on invented pages
 
 --stop-before  the name of the first step that must not happen in a rehearsal (sends, pays, creates, asks a real AI)
---width        the width of the page: smaller makes everything bigger in the video (1280, 960...)
+--width        the width of the page: smaller makes everything bigger in the video (1280 if not given, or as the scene before)
+
+Beside each video, .mouse.json holds the path of the mouse. FOLDER/.state holds the browser's state after each scene: it can open the
+accounts used in the recording, so it is never shared.
 
 The mouse, keyboard and screen of the laptop are never used. Nothing is ever overwritten.
 """
@@ -268,8 +273,8 @@ class Player:
         if r and r.status >= 400: raise Stop(f"{url} answers with the error {r.status}")
         self.landed = {url: self.page.url}
 
-    async def play(self, d, stop_before):
-        for n, (s, inside) in enumerate(script.tree(d)):
+    async def play(self, scenes, stop_before, last):
+        for n, (s, inside) in enumerate(scenes):
             if s["name"] == stop_before: return
             start, before = self.now(), await self.lines()
             try:
@@ -291,29 +296,36 @@ class Player:
             except Stop as e:
                 self.mark(s, None, start, None, 2); raise Stop(f"{s['name']} > {e}")
             self.mark(s, None, start)
-        await self.rest(1.5)
+        await self.rest(1.5 if last else .5)
 
 
-async def run(d, folder, width, stop_before, frames):
-    """Plays the script. Gives the player, and why it stopped, if it did."""
+async def run(scenes, last, filming, width, stop_before, frames, state):
+    """Plays the scenes. Gives the player, and why it stopped, if it did."""
     scale, why = W / width, None
     async with async_playwright() as p:
         b = await p.chromium.launch(channel="chrome", chromium_sandbox=True, args=[f"--force-device-scale-factor={scale}"])
         try:
-            page = await b.new_page(viewport={"width": width, "height": width * H // W}, device_scale_factor=scale)
-            me = Player(page, scale, folder is None)
+            context = await b.new_context(viewport={"width": width, "height": width * H // W}, device_scale_factor=scale, storage_state=state and state["browser"])
+            if state:  # what the site kept for the tab, which Chrome's own state leaves out
+                # ponytail: given back whenever the tab holds nothing, so a site that empties it finds it again on its next page
+                await context.add_init_script("(([origin, kept]) => { if (location.origin === origin && !sessionStorage.length) for (const k in kept) sessionStorage.setItem(k, kept[k]) })(%s)" % json.dumps(state["tab"]))
+            page = await context.new_page()
+            me = Player(page, scale, not filming)
+            if state: me.hand = tuple(state["hand"])
             page.on("dialog", lambda x: (me.notes.append(f"a browser message opened, can't be filmed and was refused: {x.message[:80]}"), asyncio.ensure_future(x.dismiss())))
             page.on("popup", lambda x: me.notes.append("a new tab or window opened: it is not filmed"))
             try:
-                await me.go(script.tree(d)[0][0]["source"])
-                if folder: await me.film(frames)
-                await me.play(d, stop_before)
+                await me.go(scenes[0][0]["source"])
+                if filming: await me.film(frames)
+                await me.play(scenes, stop_before, last)
             except Stop as e:
                 why = str(e)
                 if any(re.search(r"recaptcha|hcaptcha|challenges\.cloudflare", f.url) for f in page.frames): me.notes.append("this page holds a captcha: only the user may answer it")
                 try: me.seen = await page.locator("body").aria_snapshot(timeout=3000)
                 except Error: me.seen = ""
             me.end = time.time()
+            if filming and not why:
+                me.state = {"browser": await context.storage_state(indexed_db=True), "tab": await page.evaluate("[location.origin, {...sessionStorage}]"), "hand": me.hand, "width": width}
         finally: await b.close()
     return me, why
 
@@ -335,35 +347,98 @@ def movie(me, path):
         ff.stdin.write(data)
     ff.stdin.close()
     if ff.wait(): sys.exit("ffmpeg could not write the video")
+    seal(part, path, n, marks, me.trail)
+
+
+def seal(part, path, n, marks, trail):
+    """Gives the video its name, only if it holds what it must."""
     r = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-count_packets", "-show_streams", "-show_format", "-of", "json", part]))
     v = r["streams"][0]
     if (v["width"], v["height"], int(v["nb_read_packets"]), v["avg_frame_rate"]) != (W, H, n, f"{FPS}/1") or json.loads(r["format"]["tags"]["comment"]) != marks:
         sys.exit(f"check failed: the video or its bookmarks are not what was recorded. Don't use {part}")
     os.rename(part, path)
-    with open(path[:-4] + ".mouse.json", "w") as o: json.dump(me.trail, o)
+    with open(path[:-4] + ".mouse.json", "w") as o: json.dump(trail, o)
 
 
 def smooth(me):
     """Pictures a second while something moves: the gaps under 0.1 s."""
     g = sorted(y[0] - x[0] for x, y in zip(me.frames, me.frames[1:]) if y[0] - x[0] < .1)
-    return round(len(g) / sum(g)) if g else 0
+    return f"{round(len(g) / sum(g))} pictures a second while something moves (the video keeps {FPS})" if len(g) >= 30 else "too little movement to measure the smoothness"
 
 
-def main(do, d, folder=None, width=1280, stop_before=None):
+def takes(folder, base):
+    """{number: good or not} of the takes already there"""
+    return {int(m[1]): not m[2] for f in os.listdir(folder) if (m := re.fullmatch(rf"{base}take-(\d+)(-stopped)?\.mp4", f))}
+
+
+def last_take(folder, n):
+    """(number, video, state) of the last good take of a scene, or None"""
+    k = max([k for k, good in takes(folder, f"scene-{n}-").items() if good], default=None)
+    if k is None: return None
+    name = f"scene-{n}-take-{k}"
+    try: return k, os.path.join(folder, name + ".mp4"), json.load(open(os.path.join(folder, ".state", name + ".json")))
+    except OSError: sys.exit(f"the browser's state after {name} is missing in {folder}/.state: record this scene again")
+
+
+def main(do, d, folder=None, width=None, stop_before=None, scene=None):
     """Gives the video, or None after a rehearsal; exits with the reason when a step fails."""
     if stop_before and stop_before not in [s["name"] for s in d["steps"]]: sys.exit(f"no step is named {stop_before}")
-    if do == "record":
-        os.makedirs(folder, exist_ok=True)
-        k = 1 + max([int(m[1]) for f in os.listdir(folder) if (m := re.match(r"take-(\d+)", f))], default=0)
+    scenes, filming, before, base = script.tree(d), do == "record", None, ""
+    many = len(scenes)
+    if filming:
+        folder = os.path.abspath(folder); os.makedirs(folder, exist_ok=True)
+        if scene:
+            if not 1 <= scene <= many: sys.exit(f"the script has {many} scenes")
+            if scene > 1 and not (before := last_take(folder, scene - 1)): sys.exit(f"scene {scene - 1} has no good take yet: this one starts where it ends")
+            scenes, base = scenes[scene - 1:scene], f"scene-{scene}-"
+        path = os.path.join(folder, f"{base}take-{1 + max(takes(folder, base), default=0)}.mp4")
+    state = before and before[2]
     with tempfile.TemporaryDirectory(dir=folder, prefix=".filming-") as t:  # beside the video: the pictures can be heavy for a memory disk
-        me, why = asyncio.run(run(d, folder, width, stop_before, t))
-        path = None
-        if do == "record" and me.frames:
-            path = os.path.join(os.path.abspath(folder), f"take-{k}{'-stopped' if why else ''}.mp4"); movie(me, path)
-            print(f"video: {path}\n{(me.end - me.zero):.1f} s, {len(me.marks)} bookmarks, {smooth(me)} pictures a second while something moves (the video keeps {FPS})")
+        me, why = asyncio.run(run(scenes, scene in (None, many), filming, width or (state["width"] if state else 1280), stop_before, t, state))
+        if filming and me.frames:
+            if why: path = path[:-4] + "-stopped.mp4"
+            elif scene:  # before the video, so that a video always has its state
+                hidden = os.path.join(folder, ".state"); os.makedirs(hidden, mode=0o700, exist_ok=True)
+                with open(os.open(os.path.join(hidden, os.path.basename(path)[:-4] + ".json"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as o:
+                    json.dump({**me.state, "after": before and before[0], "played": played(*scenes[0])}, o)
+            movie(me, path)
+            print(f"video: {path}\n{(me.end - me.zero):.1f} s, {len(me.marks)} bookmarks, {smooth(me)}")
     for n in dict.fromkeys(me.notes): print("warning: " + n)
     if why: sys.exit(f"STOPPED at {why}\non the page then:\n{me.seen[:3000]}")
     if do == "rehearse": print(f"the rehearsal went well{f', up to the step before: {stop_before}' if stop_before else ''}")
+    elif scene and scene < many and last_take(folder, scene + 1): print(f"warning: scene {scene + 1} was recorded after an older take of this one: look at the joined video, or record it again")
+    return path if filming else None
+
+
+def played(s, inside):
+    """What a take shows: compared with the script when the scenes are joined."""
+    return [{k: v for k, v in x.items() if k != "position"} for x in (s, *inside)]
+
+
+def join(d, folder):
+    folder, parts, bad = os.path.abspath(folder), [], []
+    if not os.path.isdir(folder): sys.exit(f"no such folder: {folder}")
+    for n, (s, inside) in enumerate(script.tree(d), 1):
+        t = last_take(folder, n)
+        if not t: bad.append(f"scene {n} ({s['name']}) has no good take")
+        elif t[2]["played"] != played(s, inside): bad.append(f"scene {n} ({s['name']}) changed in the script after its last take")
+        elif parts and t[2]["after"] != parts[-1][0]: print(f"warning: scene {n} was recorded after take {t[2]['after']} of scene {n - 1}, and take {parts[-1][0]} is used: check that they fit")
+        parts.append(t or (None,))
+    if bad: sys.exit("not joined:\n  " + "\n  ".join(bad))
+    marks, trail, at = [], [], 0
+    for _, v, _ in parts:
+        r = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-count_packets", "-show_streams", "-show_format", "-of", "json", v]))
+        ms = at * 1000 / FPS
+        marks += [{**m, "start_ms": round(m["start_ms"] + ms), "end_ms": round(m["end_ms"] + ms)} for m in json.loads(r["format"]["tags"]["comment"])]
+        with open(v[:-4] + ".mouse.json") as o: trail += [[round(t + ms), x, y] for t, x, y in json.load(o)]
+        at += int(r["streams"][0]["nb_read_packets"])
+    if wrong := bookmarks.problems(marks, at / FPS * 1000): sys.exit("the bookmarks are not right, nothing joined:\n  " + "\n  ".join(wrong))
+    path = os.path.join(folder, f"take-{1 + max(takes(folder, ''), default=0)}.mp4")
+    with tempfile.NamedTemporaryFile("w", suffix=".txt") as l:
+        l.write("".join("file '%s'\n" % v.replace("'", "'\\''") for _, v, _ in parts)); l.flush()
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", l.name, "-map", "0:v", "-c", "copy", "-metadata", "comment=" + json.dumps(marks, ensure_ascii=False), path + ".part.mp4"], check=True)
+    seal(path + ".part.mp4", path, at, marks, trail)
+    print(f"video: {path}\n{at / FPS:.1f} s, {len(parts)} scenes, {len(marks)} bookmarks")
     return path
 
 
@@ -375,18 +450,67 @@ PAGE = """<!doctype html><title>t</title><style>body{margin:0;font:18px sans-ser
 <button id=far onclick="this.textContent='Reached'">Far away</button>""" % "".join(f"<li>Task {i}</li>" for i in range(20))
 
 
-def check():
-    import contextlib, copy, http.server, io, threading
+STORE = """<!doctype html><body style="background:%s;font:30px sans-serif"><p id=o></p><button onclick="document.cookie='a=cookie';localStorage.b='local';sessionStorage.c='tab';o.textContent='Kept'">Keep</button>
+<script>if (location.search) o.textContent = [document.cookie, localStorage.b, sessionStorage.c].join(' ')</script>"""
+
+
+def serve():
+    import http.server, threading
     class Page(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200 if self.path != "/missing" else 404); self.send_header("Content-Type", "text/html"); self.end_headers()
-            self.wfile.write((PAGE if self.path == "/" else "<h1>Another site</h1>").encode())
+            self.wfile.write((PAGE if self.path == "/" else STORE % ("#0a0" if "?" in self.path else "#fff") if self.path.startswith("/store") else "<h1>Another site</h1>").encode())
         def log_message(self, *a): pass
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{srv.server_port}/"
+
+
+def steps_maker():
     steps = []
     def step(type, name, parent=None, source=None, gesture=None, target=None, value=None, expected=None):
         steps.append(dict(id=len(steps) + 1, script_id=1, parent_id=parent, position=len(steps) + 1, type=type, name=name, source=source, gesture=gesture, target=target, value=value, expected=expected))
-    home = f"http://127.0.0.1:{srv.server_port}/"
+    return steps, step
+
+
+def color(v, ms, x, y):
+    return tuple(subprocess.check_output(["ffmpeg", "-v", "error", "-ss", f"{ms / 1000:.3f}", "-i", v, "-vf", f"crop=2:2:{x}:{y}", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])[:3])
+
+
+def far(a, b): return max(abs(x - y) for x, y in zip(a, b))
+
+
+def inside_of(v):
+    return {m["name"]: m for m in json.loads(json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_format", "-of", "json", v]))["format"]["tags"]["comment"])}
+
+
+def check_scenes():
+    import contextlib, copy, io
+    (steps, step), home = steps_maker(), serve()
+    step(1, "Keep it", source=home + "store"); step(2, "Keep", 1, gesture=1, target='button "Keep"', expected='"Kept"')
+    step(1, "Find it again", source=home + "store?2", expected='"a=cookie local tab"')
+    d = dict(script=dict(id=1, format=1, title="t", goal="g", account=None), steps=steps)
+    def refused(words, f, *a, **k):
+        try: f(*a, **k)
+        except SystemExit as e: assert words in str(e), e
+        else: raise AssertionError(f"not refused: {words}")
+    with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()) as said:
+        t += "/it's here"
+        refused("scene 1 has no good take", main, "record", d, t, scene=2)
+        one = main("record", d, t, scene=1, width=960); refused("has no good take", join, d, t)
+        two = main("record", d, t, scene=2); assert "warning" not in said.getvalue(), said.getvalue()
+        assert [os.path.basename(x) for x in (one, two)] == ["scene-1-take-1.mp4", "scene-2-take-1.mp4"] and last_take(t, 2)[2]["width"] == 960
+        assert os.stat(t + "/.state").st_mode & 0o77 == 0 and os.stat(t + "/.state/scene-1-take-1.json").st_mode & 0o77 == 0
+        v = join(d, t); m = inside_of(v); first = inside_of(one); limit = m["Find it again"]["start_ms"]
+        assert os.path.basename(v) == "take-1.mp4" and m["Keep"] == first["Keep"] and len(m) == 3 and limit > m["Keep it"]["end_ms"]
+        assert far(color(v, limit - 250, 1900, 900), (255, 255, 255)) < 12 and far(color(v, limit + 250, 1900, 900), (0, 170, 0)) < 12, "the scenes are not joined where the bookmarks say"
+        x = copy.deepcopy(d); x["steps"][1]["expected"] = "Kept"; refused("changed in the script", join, x, t)
+        main("record", d, t, scene=1); join(d, t); assert said.getvalue().count("warning") == 2 and os.path.exists(t + "/take-2.mp4")
+    return "scenes ok"
+
+
+def check_take():
+    import contextlib, copy, io
+    (steps, step), home = steps_maker(), serve()
     step(1, "Tasks", source=home, expected='"Added"')
     step(2, "Scroll the list", 1, gesture=3, target='list "Tasks"', expected='"Task 19" is seen')
     step(2, "Open", 1, gesture=1, target='button "New task"', expected='The field "Title"')
@@ -417,29 +541,34 @@ def check():
         stops(broken(2, target='button "Delete"'), "2 on the screen"); stops(broken(2, target='button "Nowhere"'), "not on the page")
         stops(broken(2, expected='"Far away"'), "out of the screen"); stops(broken(0, source=home + "missing"), "404")
         v = main("record", d, t)
-        marks = {m["name"]: m for m in json.loads(json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-show_format", "-of", "json", v]))["format"]["tags"]["comment"])}
+        marks = inside_of(v)
         assert sorted(os.listdir(t)) == ["take-1.mouse.json", "take-1.mp4"] and len(marks) == len(steps) and all(m["result"] == 1 for m in marks.values())
-        def color(ms, x, y): return tuple(subprocess.check_output(["ffmpeg", "-v", "error", "-ss", f"{ms / 1000:.3f}", "-i", v, "-vf", f"crop=2:2:{x}:{y}", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])[:3])
-        far = lambda a, b: max(abs(x - y) for x, y in zip(a, b))
         # the page turns green when the wait ends; the button turns yellow under the mouse, and its box is where it is in the video
-        assert far(color(marks["Saved"]["start_ms"] + 200, 1900, 900), (255, 255, 255)) < 12 and far(color(marks["Saved"]["end_ms"] + 200, 1900, 900), (0, 170, 0)) < 12
+        assert far(color(v, marks["Saved"]["start_ms"] + 200, 1900, 900), (255, 255, 255)) < 12 and far(color(v, marks["Saved"]["end_ms"] + 200, 1900, 900), (0, 170, 0)) < 12
         x, y, w, h = marks["Open"]["target_box"]
-        assert far(color(marks["Open"]["start_ms"] + 150, x + 8, y + h // 2), (255, 204, 0)) < 20 and far(color(marks["Open"]["start_ms"] - 700, x + 8, y + h // 2), (255, 204, 0)) > 60
+        assert far(color(v, marks["Open"]["start_ms"] + 150, x + 8, y + h // 2), (255, 204, 0)) < 20 and far(color(v, marks["Open"]["start_ms"] - 700, x + 8, y + h // 2), (255, 204, 0)) > 60
         rate = re.search(r"(\d+) pictures a second", said.getvalue())[1]
-    srv.shutdown(); print(f"ok ({rate} pictures a second)")
+    return f"take ok ({rate} pictures a second)"
+
+
+def check():
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(2) as p: print(", ".join(f.result() for f in [p.submit(check_take), p.submit(check_scenes)]))
 
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]: sys.exit(check())
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s = a.add_subparsers(dest="do", required=True)
-    for n in ("plan", "rehearse", "record"):
+    for n in ("plan", "rehearse", "record", "join"):
         x = s.add_parser(n); x.add_argument("script")
         if n == "rehearse": x.add_argument("--stop-before")
-        if n == "record": x.add_argument("folder"); x.add_argument("--width", type=int, default=1280, choices=[960, 1280, 1440, 1600, 1920])
+        if n in ("record", "join"): x.add_argument("folder")
+        if n == "record": x.add_argument("--scene", type=int); x.add_argument("--width", type=int, choices=[960, 1280, 1440, 1600, 1920])
     a = vars(a.parse_args()); do, f = a.pop("do"), a.pop("script")
     try: d = json.load(open(f, encoding="utf-8"))
     except (OSError, ValueError) as e: sys.exit(f"can't read {f}: {e}")
     if bad := problems(d): sys.exit("the script can't be played:\n  " + "\n  ".join(bad))
     if do == "plan": plan(d)
+    elif do == "join": join(d, a["folder"])
     else: main(do, d, **a)
