@@ -36,7 +36,7 @@ Video sources: web (click, type, scroll, drag, key)
 - **A scene starts on its page, freshly opened:** an open form or a scroll position is not kept from the scene before. If a scene needs one, join the two scenes in the script.
 - **`FOLDER/.state` can open the accounts used in the recording.** Never share or commit it. Once the video is finished, propose to delete it.
 - **A captcha is for the user.** Stop and tell them. Never work around it, nor around a site that refuses automated visits.
-- **Passwords and codes never go in a script.** An experience that needs an account waits for the skill of saved sessions.
+- **Passwords and codes never go in a script.** An experience that needs an account uses `chrome-session`: the script's `account` is the name of a saved one. A sign-up to film writes `{password}` and `{code}`: the user is asked while it plays.
 - Recordings and scripts stay out of this repository: they hold personal details.
 
 ## Limits

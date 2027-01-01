@@ -9,6 +9,7 @@ This repository stops when the recording is ready to edit. Editing (cutting paus
 | Skill | What it does | State |
 | -- | -- | -- |
 | [chrome-record](skills/chrome-record/SKILL.md) | Plays a video's script in a hidden Chrome, like a person, and films it with its bookmarks | First version, tried on invented pages only |
+| [chrome-session](skills/chrome-session/SKILL.md) | Keeps a signed-in account for recordings, or helps create one, filmed or not | First version, tried on an invented site only |
 
 It reads scripts written by `video-script` (repository `media-skills`) and hands over to `filmcraft-bookmarks` (repository `filmcraft-skills`): both must be installed.
 

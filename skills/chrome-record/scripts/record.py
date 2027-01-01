@@ -10,6 +10,7 @@
   record.py --check                                  self-check on invented pages
 
 --stop-before  the name of the first step that must not happen in a rehearsal (sends, pays, creates, asks a real AI)
+--save-account when the script creates an account: the name to save it under, for the next recordings
 --width        the width of the page: smaller makes everything bigger in the video (1280 if not given, or as the scene before)
 
 Beside each video, .mouse.json holds the path of the mouse. FOLDER/.state holds the browser's state after each scene: it can open the
@@ -19,9 +20,9 @@ The mouse, keyboard and screen of the laptop are never used. Nothing is ever ove
 """
 import argparse, asyncio, base64, json, os, random, re, subprocess, sys, tempfile, time
 SKILLS = os.path.join(os.path.expanduser("~"), ".claude/skills")
-sys.path[:0] = [f"{SKILLS}/video-script/scripts", f"{SKILLS}/filmcraft-bookmarks/scripts"]
+sys.path[:0] = [f"{SKILLS}/video-script/scripts", f"{SKILLS}/filmcraft-bookmarks/scripts", os.path.join(os.path.dirname(os.path.realpath(__file__)), "../../chrome-session/scripts")]
 try:
-    import bookmarks, script
+    import bookmarks, script, session
     from playwright.async_api import Error, async_playwright
 except ImportError as e:
     sys.exit(f"missing: {e.name}. This needs the skills video-script and filmcraft-bookmarks, and Playwright for Python")
@@ -36,8 +37,21 @@ ONE = r'([a-z]+(?: [a-z]+)?) "([^"]+)"'
 TARGET = re.compile(rf'{ONE}(?: in {ONE})?$')
 
 
+ASKED = {"{password}": "password", "{code}": "code"}  # values the user gives while it plays: never in a script, a message or the picture
+
+
 class Stop(Exception):
     pass
+
+
+async def ask(what, step):
+    """A small window of the system, for the user only."""
+    subprocess.run(["notify-send", "Recording", f"The {what} is needed: {step}"], check=False)
+    p = await asyncio.create_subprocess_exec("zenity", "--entry", "--title=Recording", f"--text=Type the {what} for: {step}", *(["--hide-text"] if what == "password" else []),
+                                             "--timeout=300", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    said = (await p.communicate())[0].decode().strip()
+    if p.returncode or not said: raise Stop(f"the {what} was not given")
+    return said
 
 
 def target(text):
@@ -55,7 +69,6 @@ def expected(text):
 def problems(d):
     out = script.problems(d)
     if out: return out
-    if d["script"]["account"]: out.append(f'account "{d["script"]["account"]}": this skill can\'t open a saved session yet')
     for s in d["steps"]:
         bad = lambda m: out.append(f"step {s['id']} ({s['name']}): {m}")
         if s["type"] == 1 and script.kind(s["source"]) != "web": bad(f"not a web page: {s['source']}")
@@ -76,7 +89,7 @@ def plan(d):
 class Player:
     def __init__(self, page, scale, fast):
         self.page, self.scale, self.fast = page, scale, fast
-        self.marks, self.trail, self.frames, self.notes = [], [], [], []
+        self.marks, self.trail, self.frames, self.notes, self.secrets, self.state = [], [], [], [], [], None
         self.hand, self.zero, self.changed = (page.viewport_size["width"] * .6, page.viewport_size["height"] * .6), time.time(), time.time()
 
     def now(self): return round((time.time() - self.zero) * 1000)
@@ -218,8 +231,11 @@ class Player:
 
     async def act(self, s, scene):
         g, where, start, box, one = s["gesture"], target(s["target"]), None, None, None
-        mouse, keys = self.page.mouse, self.page.keyboard
+        mouse, keys, text = self.page.mouse, self.page.keyboard, s["value"]
         try:
+            if g == 2 and text in ASKED:
+                await self.find(where); what = ASKED[text]; print(f"waiting for the user: the {what}", flush=True)
+                text = await ask(what, s["name"]); self.secrets.append(text)
             if g == 3:
                 one = await self.find(where) if where else None
                 b = await one.bounding_box() if one else None
@@ -235,13 +251,16 @@ class Player:
                 elif g == 4:
                     to = await self.find(target(s["value"])); b = await to.bounding_box()
                     await mouse.down(); await self.rest(.2); await self.glide(b["x"] + b["width"] / 2, b["y"] + b["height"] / 2); await self.rest(.2); await mouse.up()
-                elif await one.evaluate("e => e.tagName") == "SELECT":
+                elif s["value"] not in ASKED and await one.evaluate("e => e.tagName") == "SELECT":
                     await one.focus(); await one.select_option(label=s["value"], timeout=ACTION * 1000)  # Chrome draws the open list outside the page: it can't be filmed
                 else:
                     await one.click(delay=80, timeout=ACTION * 1000)
                     if await one.evaluate("e => e.value ?? e.textContent"): await keys.press("Control+A")
+                    if s["value"] in ASKED:  # blurred with its neighbours: a code often has one box for each letter
+                        await one.evaluate("""e => { let p = e; while (p.parentElement && p.parentElement !== document.body && p.parentElement.querySelectorAll('input').length > p.querySelectorAll('input').length + (p === e)
+                            && ![...p.parentElement.querySelectorAll('input')].some(i => i.maxLength !== 1)) p = p.parentElement; p.style.setProperty('filter', 'blur(9px)', 'important'); }""")
                     rhythm = random.Random(s["name"])  # uneven, but the same at each take
-                    for c in s["value"]:
+                    for c in text:
                         await keys.press("Enter") if c == "\n" else await keys.type(c)
                         await self.rest(rhythm.uniform(.045, .13) + (.09 if c in " ,.@" else 0))
             self.mark(s, scene, start, box)
@@ -311,7 +330,7 @@ async def run(scenes, last, filming, width, stop_before, frames, state):
                 await context.add_init_script("(([origin, kept]) => { if (location.origin === origin && !sessionStorage.length) for (const k in kept) sessionStorage.setItem(k, kept[k]) })(%s)" % json.dumps(state["tab"]))
             page = await context.new_page()
             me = Player(page, scale, not filming)
-            if state: me.hand = tuple(state["hand"])
+            if state and state["hand"]: me.hand = tuple(state["hand"])
             page.on("dialog", lambda x: (me.notes.append(f"a browser message opened, can't be filmed and was refused: {x.message[:80]}"), asyncio.ensure_future(x.dismiss())))
             page.on("popup", lambda x: me.notes.append("a new tab or window opened: it is not filmed"))
             try:
@@ -323,9 +342,13 @@ async def run(scenes, last, filming, width, stop_before, frames, state):
                 if any(re.search(r"recaptcha|hcaptcha|challenges\.cloudflare", f.url) for f in page.frames): me.notes.append("this page holds a captcha: only the user may answer it")
                 try: me.seen = await page.locator("body").aria_snapshot(timeout=3000)
                 except Error: me.seen = ""
+                for x in me.secrets: me.seen, why = me.seen.replace(x, "***"), why.replace(x, "***")
             me.end = time.time()
-            if filming and not why:
-                me.state = {"browser": await context.storage_state(indexed_db=True), "tab": await page.evaluate("[location.origin, {...sessionStorage}]"), "hand": me.hand, "width": width}
+            try:
+                now, warning = await session.state_of(context)
+                if warning: me.notes.append(warning)
+                me.state = {"browser": now, "tab": await page.evaluate("[location.origin, {...sessionStorage}]"), "hand": me.hand, "width": width}
+            except Error as e: why = why or f"the browser's state can't be read: {str(e).splitlines()[0]}"; me.seen = ""
         finally: await b.close()
     return me, why
 
@@ -380,7 +403,7 @@ def last_take(folder, n):
     except OSError: sys.exit(f"the browser's state after {name} is missing in {folder}/.state: record this scene again")
 
 
-def main(do, d, folder=None, width=None, stop_before=None, scene=None):
+def main(do, d, folder=None, width=None, stop_before=None, scene=None, save_account=None):
     """Gives the video, or None after a rehearsal; exits with the reason when a step fails."""
     if stop_before and stop_before not in [s["name"] for s in d["steps"]]: sys.exit(f"no step is named {stop_before}")
     scenes, filming, before, base = script.tree(d), do == "record", None, ""
@@ -392,9 +415,13 @@ def main(do, d, folder=None, width=None, stop_before=None, scene=None):
             if scene > 1 and not (before := last_take(folder, scene - 1)): sys.exit(f"scene {scene - 1} has no good take yet: this one starts where it ends")
             scenes, base = scenes[scene - 1:scene], f"scene-{scene}-"
         path = os.path.join(folder, f"{base}take-{1 + max(takes(folder, base), default=0)}.mp4")
-    state = before and before[2]
+    state, account = before and before[2], d["script"]["account"]
+    if save_account and session.exists(save_account): sys.exit(f"{save_account} is already saved: choose another name")
+    if account and not session.exists(account): session.load(account)  # says what to do
+    if account and not state: state = {"browser": session.load(account), "tab": ["", {}], "hand": None, "width": None}
     with tempfile.TemporaryDirectory(dir=folder, prefix=".filming-") as t:  # beside the video: the pictures can be heavy for a memory disk
-        me, why = asyncio.run(run(scenes, scene in (None, many), filming, width or (state["width"] if state else 1280), stop_before, t, state))
+        me, why = asyncio.run(run(scenes, scene in (None, many), filming, width or (state and state["width"]) or 1280, stop_before, t, state))
+        if account and me.state: session.refresh(account, me.state["browser"])
         if filming and me.frames:
             if why: path = path[:-4] + "-stopped.mp4"
             elif scene:  # before the video, so that a video always has its state
@@ -405,6 +432,7 @@ def main(do, d, folder=None, width=None, stop_before=None, scene=None):
             print(f"video: {path}\n{(me.end - me.zero):.1f} s, {len(me.marks)} bookmarks, {smooth(me)}")
     for n in dict.fromkeys(me.notes): print("warning: " + n)
     if why: sys.exit(f"STOPPED at {why}\non the page then:\n{me.seen[:3000]}")
+    if save_account: session.save(save_account, me.state["browser"]); print(f"account saved as {save_account}")
     if do == "rehearse": print(f"the rehearsal went well{f', up to the step before: {stop_before}' if stop_before else ''}")
     elif scene and scene < many and last_take(folder, scene + 1): print(f"warning: scene {scene + 1} was recorded after an older take of this one: look at the joined video, or record it again")
     return path if filming else None
@@ -454,12 +482,16 @@ STORE = """<!doctype html><body style="background:%s;font:30px sans-serif"><p id
 <script>if (location.search) o.textContent = [document.cookie, localStorage.b, sessionStorage.c].join(' ')</script>"""
 
 
+SIGNUP = """<!doctype html><body style="background:#fff;font:30px sans-serif"><label>Password <input type=password></label><br><label>Code <input id=c style="font-size:30px"></label>
+<button onclick="document.cookie='who=me';location='/home'">Create</button>"""
+
+
 def serve():
     import http.server, threading
     class Page(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200 if self.path != "/missing" else 404); self.send_header("Content-Type", "text/html"); self.end_headers()
-            self.wfile.write((PAGE if self.path == "/" else STORE % ("#0a0" if "?" in self.path else "#fff") if self.path.startswith("/store") else "<h1>Another site</h1>").encode())
+            self.wfile.write((PAGE if self.path == "/" else SIGNUP if self.path == "/signup" else ("<h1>Hello me</h1>" if "who=me" in self.headers.get("Cookie", "") else "<h1>Sign in</h1>") if self.path == "/home" else STORE % ("#0a0" if "?" in self.path else "#fff") if self.path.startswith("/store") else "<h1>Another site</h1>").encode())
         def log_message(self, *a): pass
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page); threading.Thread(target=srv.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{srv.server_port}/"
@@ -508,6 +540,36 @@ def check_scenes():
     return "scenes ok"
 
 
+def check_account():
+    """An account created with a password and a code, saved, then used by another script."""
+    import contextlib, io
+    global ask
+    (steps, step), home = steps_maker(), serve()
+    step(1, "Sign up", source=home + "signup"); step(2, "Give the password", 1, gesture=2, target='field "Password"', value="{password}", expected="It is hidden")
+    step(2, "Give the code", 1, gesture=2, target='field "Code"', value="{code}", expected="It is blurred"); step(2, "Create it", 1, gesture=1, target='button "Create"', expected='"Hello me"')
+    d = dict(script=dict(id=1, format=1, title="t", goal="g", account=None), steps=steps); assert problems(d) == [], problems(d)
+    asked = []
+    async def ask(what, step): asked.append(what); return {"password": "pa55", "code": "WWWW"}[what]
+    with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()) as said:
+        session.ROOT = t + "/sessions"
+        v = main("record", d, t, save_account="me"); m = inside_of(v)
+        x, y, w, h = m["Give the code"]["target_box"]
+        box = subprocess.check_output(["ffmpeg", "-v", "error", "-ss", f"{m['Give the code']['end_ms'] / 1000 + .3:.3f}", "-i", v, "-vf", f"crop={w - 40}:{h - 16}:{x + 20}:{y + 8}", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+        assert asked == ["password", "code"] and min(box) > 90, ("the code can be read in the video", min(box))
+        again, step2 = steps_maker(); step2(1, "Back", source=home + "home", expected='"Hello me"')
+        main("rehearse", dict(script=dict(d["script"], account="me"), steps=again))
+        try: main("rehearse", dict(script=dict(d["script"], account="other"), steps=again))
+        except SystemExit as e: assert "no account is saved" in str(e), e
+        else: raise AssertionError("an unknown account was accepted")
+        steps[3]["target"] = 'button "Nowhere"'
+        global ACTION; ACTION = 1
+        try: main("rehearse", d)
+        except SystemExit as e: assert "WWWW" not in str(e) and "pa55" not in str(e) and "***" in str(e), e
+        else: raise AssertionError("not stopped")
+        assert "WWWW" not in said.getvalue() and "pa55" not in said.getvalue()
+    return "account ok"
+
+
 def check_take():
     import contextlib, copy, io
     (steps, step), home = steps_maker(), serve()
@@ -553,7 +615,7 @@ def check_take():
 
 def check():
     from concurrent.futures import ProcessPoolExecutor
-    with ProcessPoolExecutor(2) as p: print(", ".join(f.result() for f in [p.submit(check_take), p.submit(check_scenes)]))
+    with ProcessPoolExecutor(3) as p: print(", ".join(f.result() for f in [p.submit(check_take), p.submit(check_scenes), p.submit(check_account)]))
 
 
 if __name__ == "__main__":
@@ -562,6 +624,7 @@ if __name__ == "__main__":
     s = a.add_subparsers(dest="do", required=True)
     for n in ("plan", "rehearse", "record", "join"):
         x = s.add_parser(n); x.add_argument("script")
+        if n in ("rehearse", "record"): x.add_argument("--save-account")
         if n == "rehearse": x.add_argument("--stop-before")
         if n in ("record", "join"): x.add_argument("folder")
         if n == "record": x.add_argument("--scene", type=int); x.add_argument("--width", type=int, choices=[960, 1280, 1440, 1600, 1920])
